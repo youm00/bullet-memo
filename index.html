@@ -251,6 +251,19 @@
     font-size: 0.68rem;
   }
 
+  /* ── 複数選択 ── */
+  .sel-bar { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .sel-bar .btn { padding: 5px 10px; font-size: 0.75rem; }
+  .msg-check {
+    width: 18px; height: 18px;
+    accent-color: var(--accent);
+    flex-shrink: 0;
+    margin-top: 7px;
+    pointer-events: none;
+  }
+  .msg-item.checked { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  .msg-item { user-select: none; }
+
   /* ── Main panel ── */
   .main {
     display: flex;
@@ -980,6 +993,11 @@
         <span class="search-icon">🔍</span>
         <input class="search-input" id="searchInput" placeholder="検索..." oninput="filterMessages(this.value)">
       </div>
+      <div class="sel-bar">
+        <button class="btn btn-secondary" id="btnMultiToggle" onclick="toggleMultiMode()">☑ 選択</button>
+        <button class="btn btn-secondary" id="btnSelAll" style="display:none" onclick="selectAllVisible()">全選択</button>
+        <button class="btn btn-secondary" id="btnSelNone" style="display:none" onclick="clearChecked()">解除</button>
+      </div>
     </div>
     <div class="msg-list" id="msgList">
       <div class="loading-overlay" id="loadingState">
@@ -1113,6 +1131,9 @@ let selectedId = null;
 let currentTab = 'memo';
 let selectedFiles = []; // 複数ファイル対応
 let uploadAbortController = null; // アップロードキャンセル用
+let multiMode = false;            // 複数選択モード
+let checkedIds = new Set();       // 複数選択モードでチェック中のID
+let lastCheckedId = null;         // Shift+クリックの範囲選択の起点
 
 const CONTENT_BASE = 'https://content.dropboxapi.com/2';
 const API_BASE = 'https://api.dropboxapi.com/2';
@@ -1370,7 +1391,8 @@ function renderList(list) {
       ? `<div class="msg-thumbnail-placeholder" id="thumb-${m.id}" data-path="${escHtml(m.filePath || '')}">🖼️</div>`
       : '';
     return `
-    <div class="msg-item ${m.id === selectedId ? 'active' : ''}" data-id="${m.id}" onclick="selectMessage('${m.id}')">
+    <div class="msg-item ${!multiMode && m.id === selectedId ? 'active' : ''} ${multiMode && checkedIds.has(m.id) ? 'checked' : ''}" data-id="${m.id}" onclick="onItemClick(event, '${m.id}')">
+      ${multiMode ? `<input type="checkbox" class="msg-check" tabindex="-1" ${checkedIds.has(m.id) ? 'checked' : ''}>` : ''}
       <div class="msg-icon ${getIconClass(m)}" style="pointer-events:none;${isImage ? 'display:none' : ''}">${getIconEmoji(m)}</div>
       ${thumbnailHtml}
       <div class="msg-body" style="pointer-events:none">
@@ -1391,6 +1413,13 @@ function renderList(list) {
       loadThumbnail(m.id, m.filePath);
     }
   });
+
+  // 複数選択中は、存在しなくなったIDを外して表示を更新（ポーリング更新後など）
+  if (multiMode) {
+    const alive = new Set(messages.map(x => x.id));
+    checkedIds = new Set([...checkedIds].filter(id => alive.has(id)));
+    updateMultiToolbar();
+  }
 }
 
 async function loadThumbnail(id, filePath) {
@@ -1418,7 +1447,7 @@ function filterMessages(q) {
     : messages;
   renderList(filtered);
   // 選択中アイテムのハイライトを復元
-  if (selectedId) {
+  if (selectedId && !multiMode) {
     const item = document.querySelector(`.msg-item[data-id="${selectedId}"]`);
     if (item) item.classList.add('active');
   }
@@ -1426,6 +1455,8 @@ function filterMessages(q) {
 
 // ── Select message ──
 function selectMessage(id) {
+  if (multiMode) return;
+  resetToolbarLabels();
   selectedId = id;
   const msg = messages.find(m => m.id === id);
   if (!msg) return;
@@ -1548,6 +1579,7 @@ function copySelected() {
 }
 
 async function downloadSelected() {
+  if (multiMode) return downloadChecked();
   const msg = messages.find(m => m.id === selectedId);
   if (!msg || !msg.filePath) return;
 
@@ -1580,6 +1612,7 @@ async function downloadSelected() {
 }
 
 async function deleteSelected() {
+  if (multiMode) return deleteChecked();
   const msg = messages.find(m => m.id === selectedId);
   if (!msg) return;
   if (!confirm(`「${msg.content.substring(0, 30)}」を削除しますか？`)) return;
@@ -1608,6 +1641,238 @@ async function deleteSelected() {
   renderList(messages);
   showToast('削除しました');
 }
+
+// ── 複数選択（まとめて削除・ダウンロード）──────────────────
+function resetToolbarLabels() {
+  const del = document.getElementById('btnDelete');
+  const dl  = document.getElementById('btnDownload');
+  del.textContent = '削除';
+  del.disabled = false;
+  dl.textContent = '⬇ ダウンロード';
+  dl.disabled = false;
+}
+
+function toggleMultiMode() {
+  multiMode ? exitMultiMode() : enterMultiMode();
+}
+
+function enterMultiMode() {
+  multiMode = true;
+  checkedIds = new Set();
+  lastCheckedId = null;
+  selectedId = null;
+  document.getElementById('btnMultiToggle').textContent = '✕ 選択終了';
+  document.getElementById('btnSelAll').style.display = '';
+  document.getElementById('btnSelNone').style.display = '';
+  document.getElementById('btnEdit').style.display = 'none';
+  document.getElementById('btnCopy').style.display = 'none';
+  renderList(messages); // チェックボックスを表示（末尾で updateMultiToolbar が走る）
+  filterMessages(document.getElementById('searchInput').value);
+}
+
+function exitMultiMode() {
+  multiMode = false;
+  checkedIds = new Set();
+  lastCheckedId = null;
+  document.getElementById('btnMultiToggle').textContent = '☑ 選択';
+  document.getElementById('btnSelAll').style.display = 'none';
+  document.getElementById('btnSelNone').style.display = 'none';
+  resetToolbarLabels();
+  ['btnDelete', 'btnEdit', 'btnCopy', 'btnDownload'].forEach(id => {
+    document.getElementById(id).style.display = 'none';
+  });
+  document.getElementById('detail').innerHTML = `
+    <div class="empty-state"><div class="empty-icon">💬</div><div>メッセージを選択してください</div></div>`;
+  filterMessages(document.getElementById('searchInput').value);
+}
+
+// 画面に表示されている項目のID（検索で絞り込み中ならその結果）
+function visibleIds() {
+  return [...document.querySelectorAll('#msgList .msg-item')].map(e => e.dataset.id);
+}
+
+function onItemClick(e, id) {
+  if (multiMode) {
+    toggleChecked(id, e.shiftKey);
+  } else if (e.ctrlKey || e.metaKey) {
+    // Ctrl/Cmd+クリックで複数選択モードに入り、その項目をチェック
+    enterMultiMode();
+    toggleChecked(id, false);
+  } else {
+    selectMessage(id);
+  }
+}
+
+function toggleChecked(id, range) {
+  const willCheck = !checkedIds.has(id);
+  if (range && lastCheckedId) {
+    const ids = visibleIds();
+    const a = ids.indexOf(lastCheckedId);
+    const b = ids.indexOf(id);
+    if (a !== -1 && b !== -1) {
+      const [from, to] = a < b ? [a, b] : [b, a];
+      for (let i = from; i <= to; i++) {
+        willCheck ? checkedIds.add(ids[i]) : checkedIds.delete(ids[i]);
+      }
+    }
+  } else {
+    willCheck ? checkedIds.add(id) : checkedIds.delete(id);
+  }
+  lastCheckedId = id;
+  syncCheckedView();
+  updateMultiToolbar();
+}
+
+function selectAllVisible() {
+  visibleIds().forEach(id => checkedIds.add(id));
+  syncCheckedView();
+  updateMultiToolbar();
+}
+
+function clearChecked() {
+  checkedIds = new Set();
+  lastCheckedId = null;
+  syncCheckedView();
+  updateMultiToolbar();
+}
+
+// リストを再描画せず、チェック状態だけ反映する（サムネイルの再読み込みを避ける）
+function syncCheckedView() {
+  document.querySelectorAll('#msgList .msg-item').forEach(el => {
+    const on = checkedIds.has(el.dataset.id);
+    el.classList.toggle('checked', on);
+    const cb = el.querySelector('.msg-check');
+    if (cb) cb.checked = on;
+  });
+}
+
+function updateMultiToolbar() {
+  if (!multiMode) return;
+  const targets = messages.filter(m => checkedIds.has(m.id));
+  const n = targets.length;
+  const files = targets.filter(m => m.type === 'file' && m.filePath);
+  const memoCount = targets.filter(m => m.type === 'memo').length;
+  const totalSize = targets.reduce((sum, m) => sum + (m.fileSize || 0), 0);
+
+  const del = document.getElementById('btnDelete');
+  const dl  = document.getElementById('btnDownload');
+  del.style.display = '';
+  dl.style.display = '';
+  del.textContent = `削除 (${n})`;
+  del.disabled = n === 0;
+  dl.textContent = `⬇ ダウンロード (${files.length})`;
+  dl.disabled = files.length === 0;
+
+  document.getElementById('detail').innerHTML = n === 0
+    ? `<div class="empty-state"><div class="empty-icon">☑</div><div>項目をクリックして選択（Shift+クリックで範囲選択）</div></div>`
+    : `<div class="empty-state"><div class="empty-icon">☑</div>
+         <div style="font-size:1.1rem;font-weight:700;color:var(--text)">${n}件選択中</div>
+         <div style="font-size:0.78rem;font-family:var(--font-mono)">メモ ${memoCount}件 / ファイル ${files.length}件${totalSize ? '（' + formatSize(totalSize) + '）' : ''}</div>
+       </div>`;
+}
+
+async function deleteChecked() {
+  const targets = messages.filter(m => checkedIds.has(m.id));
+  if (targets.length === 0) return;
+  const files = targets.filter(m => m.type === 'file' && m.filePath);
+  const note = files.length ? `\n（ファイル ${files.length}件は Dropbox からも削除されます）` : '';
+  if (!confirm(`選択した ${targets.length}件を削除しますか？${note}`)) return;
+
+  const del = document.getElementById('btnDelete');
+  const dl  = document.getElementById('btnDownload');
+  del.disabled = true;
+  dl.disabled = true;
+
+  let failed = 0;
+  try {
+    await ensureValidToken();
+    for (let i = 0; i < files.length; i++) {
+      setProgress(Math.round((i / files.length) * 90));
+      try {
+        const res = await fetch(`${API_BASE}/files/delete_v2`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: files[i].filePath })
+        });
+        // 409 は「すでに存在しない」場合。失敗扱いにしない
+        if (!res.ok && res.status !== 409) failed++;
+      } catch (_) { failed++; }
+    }
+
+    const ids = new Set(targets.map(m => m.id));
+    messages = messages.filter(m => !ids.has(m.id));
+    checkedIds = new Set();
+    lastCheckedId = null;
+    await saveMessages();
+    setProgress(100);
+    renderList(messages);
+    showToast(failed
+      ? `${targets.length}件を削除しました（Dropbox上のファイル ${failed}件は削除に失敗）`
+      : `${targets.length}件を削除しました`, failed ? 'error' : 'success');
+  } catch (e) {
+    setProgress(100);
+    showToast('削除失敗: ' + e.message, 'error');
+    renderList(messages);
+  }
+}
+
+async function downloadChecked() {
+  const targets = messages.filter(m => checkedIds.has(m.id));
+  const files = targets.filter(m => m.type === 'file' && m.filePath);
+  if (files.length === 0) { showToast('ダウンロードできるファイルがありません', 'error'); return; }
+
+  const del = document.getElementById('btnDelete');
+  const dl  = document.getElementById('btnDownload');
+  del.disabled = true;
+  dl.disabled = true;
+
+  let failed = 0;
+  try {
+    await ensureValidToken();
+    for (let i = 0; i < files.length; i++) {
+      showToast(`ダウンロード中 ${i + 1} / ${files.length}：${files[i].content}`);
+      setProgress(Math.round((i / files.length) * 90));
+      try {
+        const res = await fetch(`${CONTENT_BASE}/files/download`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${token}`,
+            'Dropbox-API-Arg': dropboxHeader({ path: files[i].filePath }),
+          }
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = files[i].content;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      } catch (_) { failed++; }
+      // ブラウザが連続ダウンロードを取りこぼさないよう少し間を空ける
+      await new Promise(r => setTimeout(r, 400));
+    }
+    setProgress(100);
+    const skipped = targets.length - files.length;
+    const parts = [`${files.length - failed}件ダウンロード完了`];
+    if (failed)  parts.push(`${failed}件失敗`);
+    if (skipped) parts.push(`メモ${skipped}件は対象外`);
+    showToast(parts.join('、'), failed ? 'error' : 'success');
+  } catch (e) {
+    setProgress(100);
+    showToast('ダウンロード失敗: ' + e.message, 'error');
+  }
+  updateMultiToolbar();
+}
+
+// Esc で複数選択モードを終了（ダイアログ等が開いていないとき）
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !multiMode) return;
+  if (document.querySelector('.compose-panel.open, .settings-panel.open, .edit-panel.open, .lightbox.open')) return;
+  exitMultiMode();
+});
 
 // ── Edit message ──
 function openEdit() {
