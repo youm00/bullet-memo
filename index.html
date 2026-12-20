@@ -251,18 +251,12 @@
     font-size: 0.68rem;
   }
 
-  /* ── 複数選択 ── */
-  .sel-bar { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
-  .sel-bar .btn { padding: 5px 10px; font-size: 0.75rem; }
-  .msg-check {
-    width: 18px; height: 18px;
-    accent-color: var(--accent);
-    flex-shrink: 0;
-    margin-top: 7px;
-    pointer-events: none;
-  }
-  .msg-item.checked { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  /* ── 選択中の行（Google Drive風：背景色で表示）── */
   .msg-item { user-select: none; }
+  .msg-item.selected {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
 
   /* ── Main panel ── */
   .main {
@@ -993,11 +987,6 @@
         <span class="search-icon">🔍</span>
         <input class="search-input" id="searchInput" placeholder="検索..." oninput="filterMessages(this.value)">
       </div>
-      <div class="sel-bar">
-        <button class="btn btn-secondary" id="btnMultiToggle" onclick="toggleMultiMode()">☑ 選択</button>
-        <button class="btn btn-secondary" id="btnSelAll" style="display:none" onclick="selectAllVisible()">全選択</button>
-        <button class="btn btn-secondary" id="btnSelNone" style="display:none" onclick="clearChecked()">解除</button>
-      </div>
     </div>
     <div class="msg-list" id="msgList">
       <div class="loading-overlay" id="loadingState">
@@ -1131,9 +1120,8 @@ let selectedId = null;
 let currentTab = 'memo';
 let selectedFiles = []; // 複数ファイル対応
 let uploadAbortController = null; // アップロードキャンセル用
-let multiMode = false;            // 複数選択モード
-let checkedIds = new Set();       // 複数選択モードでチェック中のID
-let lastCheckedId = null;         // Shift+クリックの範囲選択の起点
+let checkedIds = new Set();       // 選択中のID（1件でも複数でもここに入る）
+let anchorId = null;              // Shift+クリックの範囲選択の起点
 
 const CONTENT_BASE = 'https://content.dropboxapi.com/2';
 const API_BASE = 'https://api.dropboxapi.com/2';
@@ -1391,8 +1379,7 @@ function renderList(list) {
       ? `<div class="msg-thumbnail-placeholder" id="thumb-${m.id}" data-path="${escHtml(m.filePath || '')}">🖼️</div>`
       : '';
     return `
-    <div class="msg-item ${!multiMode && m.id === selectedId ? 'active' : ''} ${multiMode && checkedIds.has(m.id) ? 'checked' : ''}" data-id="${m.id}" onclick="onItemClick(event, '${m.id}')">
-      ${multiMode ? `<input type="checkbox" class="msg-check" tabindex="-1" ${checkedIds.has(m.id) ? 'checked' : ''}>` : ''}
+    <div class="msg-item ${checkedIds.has(m.id) ? 'selected' : ''}" data-id="${m.id}" onclick="onItemClick(event, '${m.id}')">
       <div class="msg-icon ${getIconClass(m)}" style="pointer-events:none;${isImage ? 'display:none' : ''}">${getIconEmoji(m)}</div>
       ${thumbnailHtml}
       <div class="msg-body" style="pointer-events:none">
@@ -1414,11 +1401,14 @@ function renderList(list) {
     }
   });
 
-  // 複数選択中は、存在しなくなったIDを外して表示を更新（ポーリング更新後など）
-  if (multiMode) {
+  // 他の端末の操作などで存在しなくなったIDを選択から外す（ポーリング更新後など）
+  if (checkedIds.size) {
     const alive = new Set(messages.map(x => x.id));
-    checkedIds = new Set([...checkedIds].filter(id => alive.has(id)));
-    updateMultiToolbar();
+    const kept = new Set([...checkedIds].filter(id => alive.has(id)));
+    if (kept.size !== checkedIds.size) {
+      checkedIds = kept;
+      applySelection();
+    }
   }
 }
 
@@ -1446,25 +1436,23 @@ function filterMessages(q) {
     ? messages.filter(m => m.content.toLowerCase().includes(q.toLowerCase()))
     : messages;
   renderList(filtered);
-  // 選択中アイテムのハイライトを復元
-  if (selectedId && !multiMode) {
-    const item = document.querySelector(`.msg-item[data-id="${selectedId}"]`);
-    if (item) item.classList.add('active');
+  // 検索で見えなくなった項目は選択から外す（見えないまま削除されるのを防ぐ）
+  if (checkedIds.size) {
+    const shown = new Set(visibleIds());
+    const kept = new Set([...checkedIds].filter(id => shown.has(id)));
+    if (kept.size !== checkedIds.size) {
+      checkedIds = kept;
+      applySelection();
+    }
   }
 }
 
 // ── Select message ──
-function selectMessage(id) {
-  if (multiMode) return;
-  resetToolbarLabels();
+// 1件だけ選択したときの詳細表示
+function renderSingle(id) {
   selectedId = id;
   const msg = messages.find(m => m.id === id);
   if (!msg) return;
-
-  // Update list highlight
-  document.querySelectorAll('.msg-item').forEach(e => e.classList.remove('active'));
-  const item = document.querySelector(`.msg-item[data-id="${id}"]`);
-  if (item) item.classList.add('active');
 
   // Show toolbar buttons
   document.getElementById('btnDelete').style.display = '';
@@ -1579,7 +1567,7 @@ function copySelected() {
 }
 
 async function downloadSelected() {
-  if (multiMode) return downloadChecked();
+  if (checkedIds.size > 1) return downloadChecked();
   const msg = messages.find(m => m.id === selectedId);
   if (!msg || !msg.filePath) return;
 
@@ -1612,7 +1600,7 @@ async function downloadSelected() {
 }
 
 async function deleteSelected() {
-  if (multiMode) return deleteChecked();
+  if (checkedIds.size > 1) return deleteChecked();
   const msg = messages.find(m => m.id === selectedId);
   if (!msg) return;
   if (!confirm(`「${msg.content.substring(0, 30)}」を削除しますか？`)) return;
@@ -1630,6 +1618,7 @@ async function deleteSelected() {
 
   messages = messages.filter(m => m.id !== selectedId);
   selectedId = null;
+  checkedIds = new Set();
   document.getElementById('btnDelete').style.display = 'none';
   document.getElementById('btnEdit').style.display = 'none';
   document.getElementById('btnCopy').style.display = 'none';
@@ -1642,7 +1631,46 @@ async function deleteSelected() {
   showToast('削除しました');
 }
 
-// ── 複数選択（まとめて削除・ダウンロード）──────────────────
+// ── 選択（クリック / Ctrl+クリック / Shift+クリック）──────────
+// クリック：その1件だけ選択　Ctrl(Cmd)+クリック：追加・解除
+// Shift+クリック：起点からの範囲を選択（Ctrl も押していれば追加）
+function visibleIds() {
+  return [...document.querySelectorAll('#msgList .msg-item')].map(e => e.dataset.id);
+}
+
+function onItemClick(e, id) {
+  const additive = e.ctrlKey || e.metaKey;
+  if (e.shiftKey && anchorId && visibleIds().includes(anchorId)) {
+    const ids = visibleIds();
+    const a = ids.indexOf(anchorId);
+    const b = ids.indexOf(id);
+    const [from, to] = a < b ? [a, b] : [b, a];
+    if (!additive) checkedIds = new Set();
+    for (let i = from; i <= to; i++) checkedIds.add(ids[i]);
+    // 起点は動かさない（続けて Shift+クリックで範囲を調整できる）
+  } else if (additive) {
+    checkedIds.has(id) ? checkedIds.delete(id) : checkedIds.add(id);
+    anchorId = id;
+  } else {
+    checkedIds = new Set([id]);
+    anchorId = id;
+  }
+  applySelection();
+}
+
+// 外部（編集後の再表示など）から1件を選択状態にする
+function selectMessage(id) {
+  checkedIds = new Set([id]);
+  anchorId = id;
+  applySelection();
+}
+
+function clearSelection() {
+  checkedIds = new Set();
+  anchorId = null;
+  applySelection();
+}
+
 function resetToolbarLabels() {
   const del = document.getElementById('btnDelete');
   const dl  = document.getElementById('btnDownload');
@@ -1652,123 +1680,54 @@ function resetToolbarLabels() {
   dl.disabled = false;
 }
 
-function toggleMultiMode() {
-  multiMode ? exitMultiMode() : enterMultiMode();
-}
-
-function enterMultiMode() {
-  multiMode = true;
-  checkedIds = new Set();
-  lastCheckedId = null;
-  selectedId = null;
-  document.getElementById('btnMultiToggle').textContent = '✕ 選択終了';
-  document.getElementById('btnSelAll').style.display = '';
-  document.getElementById('btnSelNone').style.display = '';
-  document.getElementById('btnEdit').style.display = 'none';
-  document.getElementById('btnCopy').style.display = 'none';
-  renderList(messages); // チェックボックスを表示（末尾で updateMultiToolbar が走る）
-  filterMessages(document.getElementById('searchInput').value);
-}
-
-function exitMultiMode() {
-  multiMode = false;
-  checkedIds = new Set();
-  lastCheckedId = null;
-  document.getElementById('btnMultiToggle').textContent = '☑ 選択';
-  document.getElementById('btnSelAll').style.display = 'none';
-  document.getElementById('btnSelNone').style.display = 'none';
-  resetToolbarLabels();
-  ['btnDelete', 'btnEdit', 'btnCopy', 'btnDownload'].forEach(id => {
-    document.getElementById(id).style.display = 'none';
-  });
-  document.getElementById('detail').innerHTML = `
-    <div class="empty-state"><div class="empty-icon">💬</div><div>メッセージを選択してください</div></div>`;
-  filterMessages(document.getElementById('searchInput').value);
-}
-
-// 画面に表示されている項目のID（検索で絞り込み中ならその結果）
-function visibleIds() {
-  return [...document.querySelectorAll('#msgList .msg-item')].map(e => e.dataset.id);
-}
-
-function onItemClick(e, id) {
-  if (multiMode) {
-    toggleChecked(id, e.shiftKey);
-  } else if (e.ctrlKey || e.metaKey) {
-    // Ctrl/Cmd+クリックで複数選択モードに入り、その項目をチェック
-    enterMultiMode();
-    toggleChecked(id, false);
-  } else {
-    selectMessage(id);
-  }
-}
-
-function toggleChecked(id, range) {
-  const willCheck = !checkedIds.has(id);
-  if (range && lastCheckedId) {
-    const ids = visibleIds();
-    const a = ids.indexOf(lastCheckedId);
-    const b = ids.indexOf(id);
-    if (a !== -1 && b !== -1) {
-      const [from, to] = a < b ? [a, b] : [b, a];
-      for (let i = from; i <= to; i++) {
-        willCheck ? checkedIds.add(ids[i]) : checkedIds.delete(ids[i]);
-      }
-    }
-  } else {
-    willCheck ? checkedIds.add(id) : checkedIds.delete(id);
-  }
-  lastCheckedId = id;
-  syncCheckedView();
-  updateMultiToolbar();
-}
-
-function selectAllVisible() {
-  visibleIds().forEach(id => checkedIds.add(id));
-  syncCheckedView();
-  updateMultiToolbar();
-}
-
-function clearChecked() {
-  checkedIds = new Set();
-  lastCheckedId = null;
-  syncCheckedView();
-  updateMultiToolbar();
-}
-
-// リストを再描画せず、チェック状態だけ反映する（サムネイルの再読み込みを避ける）
-function syncCheckedView() {
+// リストを再描画せず、選択行の色だけ更新する（サムネイルの再読み込みを避ける）
+function syncSelectedView() {
   document.querySelectorAll('#msgList .msg-item').forEach(el => {
-    const on = checkedIds.has(el.dataset.id);
-    el.classList.toggle('checked', on);
-    const cb = el.querySelector('.msg-check');
-    if (cb) cb.checked = on;
+    el.classList.toggle('selected', checkedIds.has(el.dataset.id));
   });
 }
 
-function updateMultiToolbar() {
-  if (!multiMode) return;
+// 選択状態に合わせて、行の色・ツールバー・右側の表示を更新する
+function applySelection() {
+  syncSelectedView();
+  resetToolbarLabels();
+  const n = checkedIds.size;
+  const btn = id => document.getElementById(id);
+
+  if (n === 0) {
+    selectedId = null;
+    ['btnDelete', 'btnEdit', 'btnCopy', 'btnDownload'].forEach(id => { btn(id).style.display = 'none'; });
+    btn('detail').innerHTML = `
+      <div class="empty-state"><div class="empty-icon">💬</div><div>メッセージを選択してください</div></div>`;
+    return;
+  }
+
+  if (n === 1) {
+    renderSingle([...checkedIds][0]);
+    return;
+  }
+
+  // 2件以上：まとめて削除・ダウンロード
+  selectedId = null;
   const targets = messages.filter(m => checkedIds.has(m.id));
-  const n = targets.length;
   const files = targets.filter(m => m.type === 'file' && m.filePath);
   const memoCount = targets.filter(m => m.type === 'memo').length;
   const totalSize = targets.reduce((sum, m) => sum + (m.fileSize || 0), 0);
 
-  const del = document.getElementById('btnDelete');
-  const dl  = document.getElementById('btnDownload');
-  del.style.display = '';
-  dl.style.display = '';
-  del.textContent = `削除 (${n})`;
-  del.disabled = n === 0;
-  dl.textContent = `⬇ ダウンロード (${files.length})`;
-  dl.disabled = files.length === 0;
+  btn('btnEdit').style.display = 'none';
+  btn('btnCopy').style.display = 'none';
+  btn('btnDelete').style.display = '';
+  btn('btnDownload').style.display = '';
+  btn('btnDelete').textContent = `削除 (${targets.length})`;
+  btn('btnDownload').textContent = `⬇ ダウンロード (${files.length})`;
+  btn('btnDownload').disabled = files.length === 0;
 
-  document.getElementById('detail').innerHTML = n === 0
-    ? `<div class="empty-state"><div class="empty-icon">☑</div><div>項目をクリックして選択（Shift+クリックで範囲選択）</div></div>`
-    : `<div class="empty-state"><div class="empty-icon">☑</div>
-         <div style="font-size:1.1rem;font-weight:700;color:var(--text)">${n}件選択中</div>
-         <div style="font-size:0.78rem;font-family:var(--font-mono)">メモ ${memoCount}件 / ファイル ${files.length}件${totalSize ? '（' + formatSize(totalSize) + '）' : ''}</div>
-       </div>`;
+  btn('detail').innerHTML = `
+    <div class="empty-state"><div class="empty-icon">☑</div>
+      <div style="font-size:1.1rem;font-weight:700;color:var(--text)">${targets.length}件選択中</div>
+      <div style="font-size:0.78rem;font-family:var(--font-mono)">メモ ${memoCount}件 / ファイル ${files.length}件${totalSize ? '（' + formatSize(totalSize) + '）' : ''}</div>
+      <div style="font-size:0.72rem;font-family:var(--font-mono)">Ctrl+クリックで追加・解除 / Shift+クリックで範囲選択</div>
+    </div>`;
 }
 
 async function deleteChecked() {
@@ -1778,10 +1737,8 @@ async function deleteChecked() {
   const note = files.length ? `\n（ファイル ${files.length}件は Dropbox からも削除されます）` : '';
   if (!confirm(`選択した ${targets.length}件を削除しますか？${note}`)) return;
 
-  const del = document.getElementById('btnDelete');
-  const dl  = document.getElementById('btnDownload');
-  del.disabled = true;
-  dl.disabled = true;
+  document.getElementById('btnDelete').disabled = true;
+  document.getElementById('btnDownload').disabled = true;
 
   let failed = 0;
   try {
@@ -1802,10 +1759,11 @@ async function deleteChecked() {
     const ids = new Set(targets.map(m => m.id));
     messages = messages.filter(m => !ids.has(m.id));
     checkedIds = new Set();
-    lastCheckedId = null;
+    anchorId = null;
     await saveMessages();
     setProgress(100);
     renderList(messages);
+    applySelection();
     showToast(failed
       ? `${targets.length}件を削除しました（Dropbox上のファイル ${failed}件は削除に失敗）`
       : `${targets.length}件を削除しました`, failed ? 'error' : 'success');
@@ -1813,6 +1771,7 @@ async function deleteChecked() {
     setProgress(100);
     showToast('削除失敗: ' + e.message, 'error');
     renderList(messages);
+    applySelection();
   }
 }
 
@@ -1821,10 +1780,8 @@ async function downloadChecked() {
   const files = targets.filter(m => m.type === 'file' && m.filePath);
   if (files.length === 0) { showToast('ダウンロードできるファイルがありません', 'error'); return; }
 
-  const del = document.getElementById('btnDelete');
-  const dl  = document.getElementById('btnDownload');
-  del.disabled = true;
-  dl.disabled = true;
+  document.getElementById('btnDelete').disabled = true;
+  document.getElementById('btnDownload').disabled = true;
 
   let failed = 0;
   try {
@@ -1864,14 +1821,23 @@ async function downloadChecked() {
     setProgress(100);
     showToast('ダウンロード失敗: ' + e.message, 'error');
   }
-  updateMultiToolbar();
+  applySelection();
 }
 
-// Esc で複数選択モードを終了（ダイアログ等が開いていないとき）
+// キーボード：Ctrl+A で表示中の項目をすべて選択 / Esc で選択解除
+// （入力欄にフォーカスがあるとき、ダイアログが開いているときは何もしない）
 document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape' || !multiMode) return;
   if (document.querySelector('.compose-panel.open, .settings-panel.open, .edit-panel.open, .lightbox.open')) return;
-  exitMultiMode();
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+    e.preventDefault();
+    checkedIds = new Set(visibleIds());
+    anchorId = checkedIds.size ? [...checkedIds][0] : null;
+    applySelection();
+  } else if (e.key === 'Escape' && checkedIds.size) {
+    clearSelection();
+  }
 });
 
 // ── Edit message ──
